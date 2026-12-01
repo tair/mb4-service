@@ -1216,15 +1216,16 @@ export async function convertCsvToMatrix(req, res) {
  * This acts as a proxy to the curator service for better security and architecture
  */
 export async function processPdf(req, res) {
-  const request = parsePdfRequest(req)
-  if (request.error) {
-    await removeUploadedFile(req.file)
-    return res.status(request.error.httpStatus).json(request.error.body)
-  }
-
   try {
+    const request = parsePdfRequest(req)
+    if (request.error) {
+      await removeUploadedFile(req.file)
+      return res.status(request.error.httpStatus).json(request.error.body)
+    }
+
     res.json(await callCuratorProcessPdf(req.file, request.params))
   } catch (error) {
+    await removeUploadedFile(req.file)
     const failure = curatorErrorToFailure(error)
     res.status(failure.httpStatus).json(failure.body)
   }
@@ -1236,26 +1237,34 @@ export async function processPdf(req, res) {
  * minutes, longer than the proxies in front of the service keep a request open.
  */
 export async function startPdfJob(req, res) {
-  const request = parsePdfRequest(req)
-  if (request.error) {
-    await removeUploadedFile(req.file)
-    return res.status(request.error.httpStatus).json(request.error.body)
-  }
+  // Express 4 does not catch a rejected async handler: an error escaping here
+  // would leave the request unanswered and stop the process.
+  try {
+    const request = parsePdfRequest(req)
+    if (request.error) {
+      await removeUploadedFile(req.file)
+      return res.status(request.error.httpStatus).json(request.error.body)
+    }
 
-  const jobId = curatorPdfJobService.startJob(
-    () => callCuratorProcessPdf(req.file, request.params),
-    curatorErrorToFailure
-  )
-  if (!jobId) {
-    await removeUploadedFile(req.file)
-    return res.status(503).json({
-      success: false,
-      message:
-        'Too many documents are being processed right now. Please try again in a few minutes.',
-    })
-  }
+    const jobId = curatorPdfJobService.startJob(
+      () => callCuratorProcessPdf(req.file, request.params),
+      curatorErrorToFailure
+    )
+    if (!jobId) {
+      await removeUploadedFile(req.file)
+      return res.status(503).json({
+        success: false,
+        message:
+          'Too many documents are being processed right now. Please try again in a few minutes.',
+      })
+    }
 
-  res.status(202).json({ success: true, jobId })
+    res.status(202).json({ success: true, jobId })
+  } catch (error) {
+    await removeUploadedFile(req.file)
+    const failure = curatorErrorToFailure(error)
+    res.status(failure.httpStatus).json(failure.body)
+  }
 }
 
 /**
@@ -1288,6 +1297,14 @@ export async function getPdfJob(req, res) {
   res.json(response)
 }
 
+const PDF_REQUEST_FIELDS = [
+  'total_characters',
+  'page_range',
+  'zero_indexed',
+  'extraction_model',
+  'evaluation_model',
+]
+
 // Validates the upload and form fields of a process-pdf request. Returns
 // { params } or { error: { httpStatus, body } }.
 function parsePdfRequest(req) {
@@ -1303,13 +1320,21 @@ function parsePdfRequest(req) {
     )
   }
 
+  const body = req.body ?? {}
+  // A repeated field arrives as an array and a bracketed one (name[x]=...) as an
+  // object, which neither parseInt nor the curator form accepts.
+  for (const name of PDF_REQUEST_FIELDS) {
+    if (body[name] !== undefined && typeof body[name] !== 'string') {
+      return pdfRequestError(`${name} must be a single value`)
+    }
+  }
   const {
     total_characters,
     page_range,
     zero_indexed,
     extraction_model,
     evaluation_model,
-  } = req.body
+  } = body
 
   const totalChars = total_characters ? parseInt(total_characters, 10) : 1000
   if (isNaN(totalChars) || totalChars < 1) {
@@ -1334,30 +1359,30 @@ function pdfRequestError(message) {
 // Sends the uploaded document to the curator API and returns its response body.
 // The uploaded file is removed afterwards whether or not the call succeeds.
 async function callCuratorProcessPdf(file, params) {
-  const formData = new FormData()
-  formData.append('pdf_file', fs.createReadStream(file.path), {
-    filename: file.originalname,
-    contentType: file.mimetype,
-  })
-  formData.append('total_characters', params.totalChars.toString())
-
-  if (params.page_range) {
-    formData.append('page_range', params.page_range)
-  }
-  if (params.zero_indexed !== undefined) {
-    formData.append('zero_indexed', params.zero_indexed)
-  }
-  if (params.extraction_model) {
-    formData.append('extraction_model', params.extraction_model)
-  }
-  if (params.evaluation_model) {
-    formData.append('evaluation_model', params.evaluation_model)
-  }
-
-  const curatorUrl = config.curator.url || 'http://localhost:8001'
-  console.log(`Calling curator API at ${curatorUrl}/api/process-pdf`)
-
   try {
+    const formData = new FormData()
+    formData.append('pdf_file', fs.createReadStream(file.path), {
+      filename: file.originalname,
+      contentType: file.mimetype,
+    })
+    formData.append('total_characters', params.totalChars.toString())
+
+    if (params.page_range) {
+      formData.append('page_range', params.page_range)
+    }
+    if (params.zero_indexed !== undefined) {
+      formData.append('zero_indexed', params.zero_indexed)
+    }
+    if (params.extraction_model) {
+      formData.append('extraction_model', params.extraction_model)
+    }
+    if (params.evaluation_model) {
+      formData.append('evaluation_model', params.evaluation_model)
+    }
+
+    const curatorUrl = config.curator.url || 'http://localhost:8001'
+    console.log(`Calling curator API at ${curatorUrl}/api/process-pdf`)
+
     const response = await axios.post(
       `${curatorUrl}/api/process-pdf`,
       formData,
@@ -1383,7 +1408,10 @@ async function removeUploadedFile(file) {
   try {
     await fs.promises.unlink(file.path)
   } catch (unlinkError) {
-    console.warn('Failed to clean up temporary file:', unlinkError.message)
+    // Already removed by an earlier step of the same request.
+    if (unlinkError.code !== 'ENOENT') {
+      console.warn('Failed to clean up temporary file:', unlinkError.message)
+    }
   }
 }
 
