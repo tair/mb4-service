@@ -41,6 +41,7 @@ parse_ids() {
   for id in ${raw//,/ }; do
     id="${id#[Pp]}"
     [[ "$id" =~ ^[0-9]{1,7}$ ]] || fail "\"$id\" is not a project number. Use digits, e.g. 494 or P494."
+    id="$((10#$id))" # 0494 -> 494, the form every later step uses for the S3 key
     [[ "$seen" == *" $id "* ]] && continue
     seen+="$id "
     out+=("$id")
@@ -67,6 +68,11 @@ take_lock() {
   rm -rf "$LOCK_DIR" && mkdir "$LOCK_DIR"
 }
 
+# Removes the lock only if this job still owns it, so a job never frees a lock taken by another.
+release_lock() {
+  [ "$(cat "$LOCK_DIR/job" 2>/dev/null)" = "$1" ] && rm -rf "$LOCK_DIR"
+}
+
 start_export() {
   parse_ids "$@"
   take_lock || exit 3
@@ -77,8 +83,13 @@ start_export() {
   fi
   local job
   job="$(date -u +%Y%m%d-%H%M%S)-$CURATOR"
-  echo "$job" > "$LOCK_DIR/job"
   setsid nohup bash "$SCRIPT" --job "$job" "$IDS" "$CURATOR" > "$JOBS_DIR/$job.log" 2>&1 < /dev/null &
+  # PID first, then the job name: take_lock must never see a job name without a live PID,
+  # or it treats the lock as stale and a second export starts. $! is the worker itself,
+  # since setsid and nohup exec rather than fork. Only this line writes the file: a second
+  # write from the worker would empty it for a moment, and job_state would read "stopped".
+  echo $! > "$JOBS_DIR/$job.pid"
+  echo "$job" > "$LOCK_DIR/job"
   audit "started job $job: $IDS"
   echo "Started export job $job for projects $IDS."
   echo "Follow it with: wait $job"
@@ -88,8 +99,7 @@ start_export() {
 run_job() {
   local job="$1" ids="$2" id out url failed=()
   CURATOR="$3"
-  echo $$ > "$JOBS_DIR/$job.pid"
-  trap 'rm -rf "$LOCK_DIR"' EXIT
+  trap "release_lock $job" EXIT
   echo "Job $job: projects $ids, started $(date -u +%FT%TZ)"
   for id in ${ids//,/ }; do
     echo "--- P$id: building the ZIP"
@@ -136,12 +146,15 @@ pick_job() {
 }
 
 # running | done | failed | stopped (the process ended without finishing, e.g. a server restart)
+# Checks the process before the log: a job that writes DONE and exits between the two checks
+# would otherwise read as "stopped".
 job_state() {
-  local log="$JOBS_DIR/$JOB.log" pid
+  local log="$JOBS_DIR/$JOB.log" pid alive=no
+  pid="$(cat "$JOBS_DIR/$JOB.pid" 2>/dev/null)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && alive=yes
   grep -qx DONE "$log" && { echo done; return; }
   grep -qx FAILED "$log" && { echo failed; return; }
-  pid="$(cat "$JOBS_DIR/$JOB.pid" 2>/dev/null)"
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo running; else echo stopped; fi
+  if [ "$alive" = yes ]; then echo running; else echo stopped; fi
 }
 
 show_status() {
@@ -160,12 +173,13 @@ wait_job() {
   pick_job "$1"
   local log="$JOBS_DIR/$JOB.log" shown=0 total state waited=0
   while :; do
+    # Read the state before the log, so lines written just before the job ended are still shown.
+    state="$(job_state)"
     total=$(wc -l < "$log")
     if (( total > shown )); then
       sed -n "$((shown + 1)),${total}p" "$log" | grep -E '^(Job |--- |SHARED |RESULT |FAILED|Finished )|✅|❌|📤'
       shown=$total
     fi
-    state="$(job_state)"
     [ "$state" = running ] || break
     if (( waited >= WAIT_LIMIT_SECONDS )); then
       echo "Still running after $((WAIT_LIMIT_SECONDS / 60)) minutes. Check again with: wait $JOB"

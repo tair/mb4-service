@@ -130,8 +130,11 @@ async function main() {
       upload.catch(() => {})
 
       const exporter = new SDDExporter(projectId, PARTITION_ID, () => {})
-      await exporter.exportAsZip(zipStream)
-      await upload
+      const exported = exporter.exportAsZip(zipStream)
+      exported.catch(() => {})
+      // Wait on both together: a failed upload stops reading the stream, so the export
+      // would wait forever on backpressure if we awaited it first.
+      await Promise.all([exported, upload])
 
       console.log(
         `✅ Project ${projectId} completed (${Math.round(bytes / MB)}MB)`
