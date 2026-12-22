@@ -6,7 +6,7 @@ import archiver from 'archiver'
 import fs from 'fs'
 import path from 'path'
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { Readable } from 'stream'
+import { appendStream } from './archive-stream.js'
 import { NexusExporter } from '../matrix-export/nexus-exporter.js'
 import { ExportOptions } from '../matrix-export/exporter.js'
 import * as matrixService from '../../services/matrix-service.js'
@@ -242,14 +242,32 @@ export class SDDExporter {
       zlib: { level: 9 }, // Maximum compression
     })
 
-    // Handle archive errors
-    archive.on('error', (err) => {
-      throw err
+    // Rejects if the archive breaks. Throwing from the listener instead would
+    // take the whole process down.
+    const archiveFailed = new Promise((_, reject) => {
+      archive.on('error', reject)
     })
 
     // Pipe archive to output stream
     archive.pipe(outputStream)
 
+    try {
+      await Promise.race([this.fillArchive(archive), archiveFailed])
+    } catch (error) {
+      // abort() ends the archive, so disconnect it first: the output must not
+      // see a normal end and pass an incomplete ZIP off as a finished one.
+      archive.unpipe(outputStream)
+      archive.abort()
+      throw error
+    }
+
+    this.reportProgress('completed', 1, 1, 'Complete')
+  }
+
+  /**
+   * Add everything in the project to the archive and finalize it
+   */
+  async fillArchive(archive) {
     this.currentStep++
     this.reportProgress('generating_xml', 0, 1, 'Adding XML...')
 
@@ -275,8 +293,6 @@ export class SDDExporter {
 
     // Finalize the archive
     await archive.finalize()
-
-    this.reportProgress('completed', 1, 1, 'Complete')
   }
 
   /**
@@ -1193,6 +1209,8 @@ export class SDDExporter {
     for (let i = 0; i < media.length; i++) {
       const mediaItem = media[i]
       processed++
+      let downloadResult = null
+      let filename
 
       try {
         const fileSizeBytes = this.getMediaFileSize(mediaItem)
@@ -1221,17 +1239,12 @@ export class SDDExporter {
           `${processed}/${media.length} - ${mediaInfo}`
         )
 
-        const downloadResult = await this.downloadMediaFromS3(
-          s3Client,
-          mediaItem
-        )
-        if (downloadResult && downloadResult.stream) {
-          const filename = this.getMediaFilenameFromS3Key(
+        downloadResult = await this.downloadMediaFromS3(s3Client, mediaItem)
+        if (downloadResult?.stream) {
+          filename = this.getMediaFilenameFromS3Key(
             downloadResult.s3Key,
             mediaItem
           )
-          archive.append(downloadResult.stream, { name: `media/${filename}` })
-          added++
         }
       } catch (error) {
         console.error(
@@ -1239,6 +1252,14 @@ export class SDDExporter {
           error.message
         )
         // Continue with other files
+        continue
+      }
+
+      // Outside the try: a download that breaks part way leaves a damaged
+      // entry in the ZIP, so the whole export has to fail.
+      if (downloadResult?.stream) {
+        await appendStream(archive, downloadResult.stream, `media/${filename}`)
+        added++
       }
     }
 
@@ -1363,6 +1384,8 @@ export class SDDExporter {
 
     for (let i = 0; i < documents.length; i++) {
       const doc = documents[i]
+      let downloadResult = null
+      let filename
 
       try {
         this.reportProgress(
@@ -1372,22 +1395,29 @@ export class SDDExporter {
           `${i + 1}/${documents.length}`
         )
 
-        const downloadResult = await this.downloadDocumentFromS3(s3Client, doc)
-        if (downloadResult && downloadResult.stream) {
-          const filename = this.getDocumentFilenameFromS3Key(
+        downloadResult = await this.downloadDocumentFromS3(s3Client, doc)
+        if (downloadResult?.stream) {
+          filename = this.getDocumentFilenameFromS3Key(
             downloadResult.s3Key,
             doc
           )
-          archive.append(downloadResult.stream, {
-            name: `documents/${filename}`,
-          })
-          added++
         }
       } catch (error) {
         console.error(
           `Error adding document ${doc.document_id}:`,
           error.message
         )
+        continue
+      }
+
+      // Outside the try, as for media
+      if (downloadResult?.stream) {
+        await appendStream(
+          archive,
+          downloadResult.stream,
+          `documents/${filename}`
+        )
+        added++
       }
     }
 

@@ -35,6 +35,18 @@ fail() { echo "ERROR: $*" >&2; exit 2; }
 
 helper() { docker exec "$CONTAINER" node "$HELPER" "$@"; }
 
+# Builds one project's ZIP in its own container, made from the service container's image, settings
+# and network. A docker exec would die whenever the service restarts (a crash or a deploy).
+# The entrypoint is replaced because the image's own one runs migrations and starts the API.
+build_zip() {
+  local id="$1" job="$2" image network
+  image="$(docker inspect -f '{{.Image}}' "$CONTAINER")" || return 1
+  network="$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$CONTAINER")" || return 1
+  docker run --rm --init --name "curator-export-$job-$id" --network "$network" --no-healthcheck \
+    --env-file <(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER") \
+    --entrypoint node "$image" scripts/upload-project-sdd-to-s3.js --project-id="$id"
+}
+
 # Accepts "494,4515", "494 4515" or "P494"; sets IDS to "494,4515".
 parse_ids() {
   local raw="$*" id seen=" " out=()
@@ -51,7 +63,7 @@ parse_ids() {
   IDS="$(IFS=,; echo "${out[*]}")"
 }
 
-# One export at a time: each one holds a whole project ZIP in the live service container's memory.
+# One export at a time: each one compresses a whole project on the live server's two CPUs.
 take_lock() {
   mkdir "$LOCK_DIR" 2>/dev/null && return 0
   local job pid
@@ -103,7 +115,7 @@ run_job() {
   echo "Job $job: projects $ids, started $(date -u +%FT%TZ)"
   for id in ${ids//,/ }; do
     echo "--- P$id: building the ZIP"
-    if ! docker exec "$CONTAINER" npm run --silent upload:sdd -- --project-id="$id"; then
+    if ! build_zip "$id" "$job"; then
       echo "FAILED P$id: the export script reported an error (see above)."
       failed+=("$id")
       continue
