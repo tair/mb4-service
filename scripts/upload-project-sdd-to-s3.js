@@ -18,6 +18,8 @@ import s3Service from '../src/services/s3-service.js'
 import sequelizeConn from '../src/util/db.js'
 
 const MB = 1024 * 1024
+// Longer than any step that moves no data (building the XML and the matrices).
+const STALL_LIMIT_MINUTES = 20
 
 const ARGS = Object.fromEntries(
   process.argv.slice(2).map((a) => {
@@ -91,6 +93,8 @@ async function main() {
   // the whole ZIP in memory, twice, which can't work past a few GB.)
   async function uploadSingleProject(projectId) {
     let zipStream
+    let upload
+    let watchdog
     try {
       const project = await getProject(projectId)
       if (!project || !project.project_id) {
@@ -109,9 +113,11 @@ async function main() {
       // Counts bytes on their way to S3 and logs progress every 500 MB.
       let bytes = 0
       let nextLog = 500 * MB
+      let lastProgress = Date.now()
       zipStream = new Transform({
         transform(chunk, _enc, done) {
           bytes += chunk.length
+          lastProgress = Date.now()
           if (bytes >= nextLog) {
             console.log(`… project ${projectId}: ${Math.round(bytes / MB)}MB zipped`)
             nextLog += 500 * MB
@@ -120,7 +126,17 @@ async function main() {
         },
       })
 
-      const upload = s3Service.uploadStream(
+      // Last resort for a hang nothing else notices, such as a stuck upload
+      // request: end the process, so the job is reported as failed.
+      watchdog = setInterval(() => {
+        if (Date.now() - lastProgress < STALL_LIMIT_MINUTES * 60 * 1000) return
+        console.error(
+          `❌ Project ${projectId}: no progress for ${STALL_LIMIT_MINUTES} minutes, giving up at ${Math.round(bytes / MB)}MB`
+        )
+        process.exit(1)
+      }, 60 * 1000)
+
+      upload = s3Service.uploadStream(
         bucketName,
         s3Key,
         zipStream,
@@ -142,8 +158,12 @@ async function main() {
       return { success: true }
     } catch (error) {
       zipStream?.destroy(error)
+      // Let the failed upload delete its parts from S3 before the process exits.
+      await upload?.catch(() => {})
       console.error(`❌ Project ${projectId}: ${error.message}`)
       return { success: false, error: error.message }
+    } finally {
+      clearInterval(watchdog)
     }
   }
 

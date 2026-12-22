@@ -1397,5 +1397,8 @@ export async function downloadProjectSDD(req, res) {
         error: error.message,
       })
     }
+    // Part of the ZIP is already sent: cut the connection so the browser
+    // reports a failed download instead of waiting.
+    res.destroy()
   }
 }
